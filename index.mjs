@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, statSync } from 'node:fs';
-import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises';
+import { dirname, join, relative, resolve, isAbsolute, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import zlib from 'node:zlib';
@@ -11,9 +11,107 @@ export const inject = ['webServer', 'sessions', 'agents'];
 const BASE = '/session-manager';
 const PLUGIN_DIR = dirname(fileURLToPath(import.meta.url));
 const ZSTD_MAGIC = 0xfd2fb528;
+const ZSTD_SKIPPABLE_MASK = 0xfffffff0;
+const ZSTD_SKIPPABLE_MAGIC = 0x184d2a50;
+const MAX_SUMMARY_MEMO_ENTRIES = 2000;
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const WINDOWS_RESERVED_DEVICE_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)/i;
 
-/** Fast in-memory summary cache keyed by sessionId -> { rev, summary } */
+/** Fast bounded in-memory summary cache keyed by sessionId -> { rev, summary } */
 const SESSION_SUMMARY_MEMO = new Map();
+
+/** Per-session async mutex tails to serialize concurrent in-place mutations and deletes */
+const SESSION_WRITE_LOCKS = new Map();
+
+class HttpError extends Error {
+    constructor(statusCode, message) {
+        super(message);
+        this.statusCode = statusCode;
+    }
+}
+
+/**
+ * Strictly validate a sessionId against path traversal (`..`, `/`, `\`, NUL, control chars),
+ * trailing dots, and Windows DOS reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1-9`, `LPT1-9`).
+ */
+function isValidSessionId(sessionId) {
+    if (typeof sessionId !== 'string')
+        return false;
+    const trimmed = sessionId.trim();
+    if (!trimmed || trimmed !== sessionId)
+        return false;
+    if (trimmed === '.' || trimmed === '..' || trimmed.includes('..') || trimmed.endsWith('.'))
+        return false;
+    if (WINDOWS_RESERVED_DEVICE_RE.test(trimmed))
+        return false;
+    return SAFE_SESSION_ID_RE.test(trimmed);
+}
+
+/**
+ * Verify that `candidatePath` resolves strictly inside `rootDir`.
+ */
+function isPathWithinRoot(rootDir, candidatePath) {
+    const absRoot = resolve(rootDir);
+    const absTarget = resolve(candidatePath);
+    const rel = relative(absRoot, absTarget);
+    return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel);
+}
+
+/**
+ * Serialize async mutations targeting the same sessionId without leaking idle lock entries.
+ * Normalizes lock keys to lowercase on Windows to match case-insensitive NTFS paths.
+ */
+async function withSessionLock(sessionId, fn) {
+    const lockKey = process.platform === 'win32' ? String(sessionId).toLowerCase() : String(sessionId);
+    const prev = SESSION_WRITE_LOCKS.get(lockKey) ?? Promise.resolve();
+    let release;
+    const gate = new Promise(r => { release = r; });
+    const tail = prev.catch(() => {}).then(() => gate);
+    SESSION_WRITE_LOCKS.set(lockKey, tail);
+    await prev.catch(() => {});
+    try {
+        return await fn();
+    } finally {
+        release();
+        if (SESSION_WRITE_LOCKS.get(lockKey) === tail) {
+            SESSION_WRITE_LOCKS.delete(lockKey);
+        }
+    }
+}
+
+/**
+ * Crash-safe atomic write with fsync and guaranteed temp-file cleanup on failure.
+ */
+async function atomicWriteBuffer(targetFile, data) {
+    await mkdir(dirname(targetFile), { recursive: true });
+    const tmpFile = `${targetFile}.sm-tmp-${randomUUID()}`;
+    let fh = null;
+    try {
+        fh = await open(tmpFile, 'w');
+        await fh.writeFile(data);
+        await fh.sync();
+        await fh.close();
+        fh = null;
+        await rename(tmpFile, targetFile);
+    } catch (err) {
+        if (fh) {
+            try { await fh.close(); } catch { /* ignore */ }
+        }
+        await rm(tmpFile, { force: true }).catch(() => {});
+        throw err;
+    }
+}
+
+function setSummaryMemoBounded(sessionId, entry) {
+    if (SESSION_SUMMARY_MEMO.has(sessionId)) {
+        SESSION_SUMMARY_MEMO.delete(sessionId);
+    } else if (SESSION_SUMMARY_MEMO.size >= MAX_SUMMARY_MEMO_ENTRIES) {
+        const oldestKey = SESSION_SUMMARY_MEMO.keys().next().value;
+        if (oldestKey !== undefined)
+            SESSION_SUMMARY_MEMO.delete(oldestKey);
+    }
+    SESSION_SUMMARY_MEMO.set(sessionId, entry);
+}
 
 function respondJson(res, status, payload) {
     const body = JSON.stringify(payload);
@@ -31,24 +129,51 @@ async function readJsonBody(req, maxBytes = 8 * 1024 * 1024) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         total += buf.length;
         if (total > maxBytes)
-            throw new Error('请求体过大（超过 8MB 限制）');
+            throw new HttpError(413, 'Request payload exceeds 8MB limit');
         chunks.push(buf);
     }
     const raw = Buffer.concat(chunks).toString('utf8').trim();
-    return raw ? JSON.parse(raw) : {};
+    if (!raw)
+        return {};
+    let parsed;
+    try {
+        parsed = JSON.parse(raw);
+    } catch {
+        throw new HttpError(400, 'Invalid JSON request body');
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new HttpError(400, 'JSON request body must be an object');
+    }
+    return parsed;
 }
 
-/** Multi-frame Zstd scanner & decoder fallback for cold logs. */
+/** Multi-frame Zstd scanner & decoder fallback for cold logs (bounds-checked + skippable frames). */
 function decodeMultiFrameZstd(buffer) {
+    if (!Buffer.isBuffer(buffer))
+        buffer = Buffer.from(buffer);
     const outChunks = [];
     let offset = 0;
     while (offset < buffer.length) {
-        if (buffer.length - offset < 4)
-            break;
-        if (buffer.readUInt32LE(offset) !== ZSTD_MAGIC) {
+        if (buffer.length - offset < 4) {
+            throw new Error(`Truncated Zstd frame magic at byte ${offset}`);
+        }
+        const magic = buffer.readUInt32LE(offset);
+        if ((magic & ZSTD_SKIPPABLE_MASK) === ZSTD_SKIPPABLE_MAGIC) {
+            if (offset + 8 > buffer.length)
+                throw new Error(`Truncated Zstd skippable frame header at byte ${offset}`);
+            const skipLen = buffer.readUInt32LE(offset + 4);
+            const nextOffset = offset + 8 + skipLen;
+            if (nextOffset > buffer.length)
+                throw new Error(`Truncated Zstd skippable frame payload at byte ${offset}`);
+            offset = nextOffset;
+            continue;
+        }
+        if (magic !== ZSTD_MAGIC) {
             throw new Error(`Invalid Zstd frame magic at byte ${offset}`);
         }
         let pos = offset + 4;
+        if (pos >= buffer.length)
+            throw new Error(`Truncated Zstd frame descriptor at byte ${offset}`);
         const descriptor = buffer.readUInt8(pos++);
         const contentSizeFlag = descriptor >>> 6;
         const singleSegment = (descriptor & 32) !== 0;
@@ -57,6 +182,8 @@ function decodeMultiFrameZstd(buffer) {
         const dictBytes = dictFlag === 3 ? 4 : dictFlag;
         const contentSizeBytes = contentSizeFlag === 0 ? (singleSegment ? 1 : 0) : (1 << contentSizeFlag);
         pos += (singleSegment ? 0 : 1) + dictBytes + contentSizeBytes;
+        if (pos > buffer.length)
+            throw new Error(`Truncated Zstd frame header at byte ${offset}`);
         for (;;) {
             if (pos + 3 > buffer.length)
                 throw new Error('Truncated Zstd block header');
@@ -64,13 +191,21 @@ function decodeMultiFrameZstd(buffer) {
             pos += 3;
             const lastBlock = (blockHeader & 1) !== 0;
             const blockType = (blockHeader >>> 1) & 3;
+            if (blockType === 3)
+                throw new Error(`Invalid reserved Zstd block type at byte ${pos - 3}`);
             const blockSize = blockHeader >>> 3;
-            pos += blockType === 1 ? 1 : blockSize;
+            const payloadLen = blockType === 1 ? 1 : blockSize;
+            if (pos + payloadLen > buffer.length)
+                throw new Error(`Truncated Zstd block payload at byte ${pos}`);
+            pos += payloadLen;
             if (lastBlock)
                 break;
         }
-        if (checksum)
+        if (checksum) {
+            if (pos + 4 > buffer.length)
+                throw new Error(`Truncated Zstd content checksum at byte ${pos}`);
             pos += 4;
+        }
         outChunks.push(zlib.zstdDecompressSync(buffer.subarray(offset, pos)));
         offset = pos;
     }
@@ -104,11 +239,25 @@ function findSessionDiskArtifacts(sessionsRoot, projCacheDir, sessionId) {
     let totalBytes = 0;
     let primaryMtimeMs = 0;
 
+    if (!isValidSessionId(sessionId)) {
+        return {
+            sessionDirs,
+            logFiles,
+            primaryLogFile: null,
+            primaryMtimeMs: 0,
+            projCacheFile: null,
+            totalBytes: 0,
+        };
+    }
+
     if (existsSync(sessionsRoot)) {
         for (const projEnt of readdirSync(sessionsRoot, { withFileTypes: true })) {
             if (!projEnt.isDirectory())
                 continue;
-            const candidateDir = join(sessionsRoot, projEnt.name, sessionId);
+            const projDir = join(sessionsRoot, projEnt.name);
+            const candidateDir = join(projDir, sessionId);
+            if (!isPathWithinRoot(projDir, candidateDir))
+                continue;
             if (existsSync(candidateDir)) {
                 sessionDirs.push(candidateDir);
                 try {
@@ -130,7 +279,7 @@ function findSessionDiskArtifacts(sessionsRoot, projCacheDir, sessionId) {
     }
 
     const projCacheFile = join(projCacheDir, `${sessionId}.json`);
-    const hasProjCache = existsSync(projCacheFile);
+    const hasProjCache = isPathWithinRoot(projCacheDir, projCacheFile) && existsSync(projCacheFile);
     if (hasProjCache) {
         try { totalBytes += statSync(projCacheFile).size; } catch { /* ignore */ }
     }
@@ -204,7 +353,7 @@ async function readFullSessionLog(ctx, sessionId) {
     const { sessionsRoot, projCacheDir } = resolveDataPaths(ctx);
     const disk = findSessionDiskArtifacts(sessionsRoot, projCacheDir, sessionId);
     if (!disk.primaryLogFile) {
-        throw new Error(`找不到会话 ${sessionId} 的日志文件`);
+        throw new HttpError(404, `Session log file not found for ${sessionId}`);
     }
     const rawBuf = await readFile(disk.primaryLogFile);
     const decoded = disk.primaryLogFile.endsWith('.zstd')
@@ -212,7 +361,7 @@ async function readFullSessionLog(ctx, sessionId) {
         : rawBuf.toString('utf8');
     const lines = decoded.split(/\r?\n/).filter(Boolean);
     if (lines.length === 0)
-        throw new Error(`会话文件为空: ${disk.primaryLogFile}`);
+        throw new HttpError(404, `Session log file is empty: ${disk.primaryLogFile}`);
     const headerLine = JSON.parse(lines[0]);
     const { type: _t, inheritedEventCount = 0, ...header } = headerLine;
     const events = lines.slice(1).map(l => JSON.parse(l));
@@ -511,26 +660,17 @@ async function commitRewrittenSessionInPlace(ctx, sessionId, header, inheritedEv
             targetFile = loc.path;
     }
     if (!targetFile) {
-        throw new Error(`无法定位会话 ${sessionId} 的物理存储路径`);
+        throw new HttpError(404, `Unable to locate physical storage path for session ${sessionId}`);
     }
 
-    await mkdir(dirname(targetFile), { recursive: true });
-    const tmpFile = `${targetFile}.sm-tmp-${randomUUID()}`;
-    const fh = await open(tmpFile, 'w');
-    try {
-        await fh.writeFile(encodedBytes);
-        await fh.sync();
-    } finally {
-        await fh.close();
-    }
-    await rename(tmpFile, targetFile);
+    await atomicWriteBuffer(targetFile, encodedBytes);
 
     // 4. Purge all stale caches
     SESSION_SUMMARY_MEMO.delete(sessionId);
     try { persistence?.coldLogMemo?.delete?.(sessionId); } catch { /* ignore */ }
     try { await projCache?.requireTable?.()?.delete?.(sessionId); } catch { /* ignore */ }
     const projFile = join(projCacheDir, `${sessionId}.json`);
-    if (existsSync(projFile)) {
+    if (isPathWithinRoot(projCacheDir, projFile) && existsSync(projFile)) {
         await rm(projFile, { force: true }).catch(() => {});
     }
     try {
@@ -545,9 +685,7 @@ async function commitRewrittenSessionInPlace(ctx, sessionId, header, inheritedEv
             if (rawState?.sessions && Object.hasOwn(rawState.sessions, sessionId)) {
                 delete rawState.sessions[sessionId];
                 rawState.revision = (rawState.revision || 0) + 1;
-                const tmpPreset = `${presetEnhanceStateFile}.sm-tmp-${randomUUID()}`;
-                await writeFile(tmpPreset, JSON.stringify(rawState, null, 2), 'utf8');
-                await rename(tmpPreset, presetEnhanceStateFile);
+                await atomicWriteBuffer(presetEnhanceStateFile, Buffer.from(JSON.stringify(rawState, null, 2), 'utf8'));
             }
         } catch { /* ignore */ }
     }
@@ -643,7 +781,13 @@ function removeTurnsAndResequence(events, turnsToRemoveSet) {
 }
 
 async function permanentlyDeleteSessions(ctx, sessionIds) {
-    const uniqueIds = [...new Set(sessionIds.map(s => String(s ?? '').trim()).filter(Boolean))];
+    const rawIds = [...new Set(sessionIds.map(s => String(s ?? '').trim()).filter(Boolean))];
+    for (const sid of rawIds) {
+        if (!isValidSessionId(sid)) {
+            throw new HttpError(400, `Invalid sessionId: ${sid}`);
+        }
+    }
+    const uniqueIds = rawIds;
     if (uniqueIds.length === 0)
         return { deletedCount: 0, freedBytes: 0, details: [] };
 
@@ -657,59 +801,63 @@ async function permanentlyDeleteSessions(ctx, sessionIds) {
     let totalFreedBytes = 0;
 
     for (const sessionId of uniqueIds) {
-        try {
-            const loaded = await readFullSessionLog(ctx, sessionId);
-            for (const aid of collectAttachmentIdsFromEvents(loaded.events)) {
-                candidateAttachmentIds.add(aid);
-            }
-        } catch { /* ignore */ }
-
-        await unloadLiveSession(ctx, sessionId);
-
-        if (workspaceRegistry) {
-            try { await workspaceRegistry.unpinSession?.(sessionId); } catch { /* ignore */ }
-            try { await workspaceRegistry.unarchiveSession?.(sessionId); } catch { /* ignore */ }
-            for (const ws of workspaceRegistry.list?.() ?? []) {
-                if (ws.sessionIds?.includes?.(sessionId)) {
-                    try { await ws.detachSession(sessionId); } catch { /* ignore */ }
-                }
-            }
-            try { workspaceRegistry.headers?.delete?.(sessionId); } catch { /* ignore */ }
-        }
-
-        const disk = findSessionDiskArtifacts(sessionsRoot, projCacheDir, sessionId);
-        const removedPaths = [];
-        for (const dir of disk.sessionDirs) {
-            await rm(dir, { recursive: true, force: true });
-            removedPaths.push(dir);
-            const parentDir = dirname(dir);
+        await withSessionLock(sessionId, async () => {
             try {
-                if (existsSync(parentDir) && readdirSync(parentDir).length === 0) {
-                    await rm(parentDir, { recursive: true, force: true });
+                const loaded = await readFullSessionLog(ctx, sessionId);
+                for (const aid of collectAttachmentIdsFromEvents(loaded.events)) {
+                    candidateAttachmentIds.add(aid);
                 }
             } catch { /* ignore */ }
-        }
 
-        if (disk.projCacheFile && existsSync(disk.projCacheFile)) {
-            await rm(disk.projCacheFile, { force: true }).catch(() => {});
-            removedPaths.push(disk.projCacheFile);
-        }
+            await unloadLiveSession(ctx, sessionId);
 
-        SESSION_SUMMARY_MEMO.delete(sessionId);
-        try { persistence?.coldLogMemo?.delete?.(sessionId); } catch { /* ignore */ }
-        try { await projCache?.requireTable?.()?.delete?.(sessionId); } catch { /* ignore */ }
-        try {
-            const obs = ctx.get?.('sessionQuery')?._observations;
-            if (obs?.entries instanceof Map)
-                obs.entries.delete(sessionId);
-        } catch { /* ignore */ }
-        try { ctx.emit?.('api-session/removed', sessionId); } catch { /* ignore */ }
+            if (workspaceRegistry) {
+                try { await workspaceRegistry.unpinSession?.(sessionId); } catch { /* ignore */ }
+                try { await workspaceRegistry.unarchiveSession?.(sessionId); } catch { /* ignore */ }
+                for (const ws of workspaceRegistry.list?.() ?? []) {
+                    if (ws.sessionIds?.includes?.(sessionId)) {
+                        try { await ws.detachSession(sessionId); } catch { /* ignore */ }
+                    }
+                }
+                try { workspaceRegistry.headers?.delete?.(sessionId); } catch { /* ignore */ }
+            }
 
-        totalFreedBytes += disk.totalBytes;
-        details.push({
-            sessionId,
-            freedBytes: disk.totalBytes,
-            removedPaths,
+            const disk = findSessionDiskArtifacts(sessionsRoot, projCacheDir, sessionId);
+            const removedPaths = [];
+            for (const dir of disk.sessionDirs) {
+                if (!isPathWithinRoot(sessionsRoot, dir))
+                    continue;
+                await rm(dir, { recursive: true, force: true });
+                removedPaths.push(dir);
+                const parentDir = dirname(dir);
+                try {
+                    if (isPathWithinRoot(sessionsRoot, parentDir) && existsSync(parentDir) && readdirSync(parentDir).length === 0) {
+                        await rm(parentDir, { recursive: true, force: true });
+                    }
+                } catch { /* ignore */ }
+            }
+
+            if (disk.projCacheFile && isPathWithinRoot(projCacheDir, disk.projCacheFile) && existsSync(disk.projCacheFile)) {
+                await rm(disk.projCacheFile, { force: true }).catch(() => {});
+                removedPaths.push(disk.projCacheFile);
+            }
+
+            SESSION_SUMMARY_MEMO.delete(sessionId);
+            try { persistence?.coldLogMemo?.delete?.(sessionId); } catch { /* ignore */ }
+            try { await projCache?.requireTable?.()?.delete?.(sessionId); } catch { /* ignore */ }
+            try {
+                const obs = ctx.get?.('sessionQuery')?._observations;
+                if (obs?.entries instanceof Map)
+                    obs.entries.delete(sessionId);
+            } catch { /* ignore */ }
+            try { ctx.emit?.('api-session/removed', sessionId); } catch { /* ignore */ }
+
+            totalFreedBytes += disk.totalBytes;
+            details.push({
+                sessionId,
+                freedBytes: disk.totalBytes,
+                removedPaths,
+            });
         });
     }
 
@@ -777,9 +925,7 @@ async function permanentlyDeleteSessions(ctx, sessionIds) {
             }
             if (mutated) {
                 rawState.revision = (rawState.revision || 0) + 1;
-                const tmpPreset = `${presetEnhanceStateFile}.sm-del-${randomUUID()}`;
-                await writeFile(tmpPreset, JSON.stringify(rawState, null, 2), 'utf8');
-                await rename(tmpPreset, presetEnhanceStateFile);
+                await atomicWriteBuffer(presetEnhanceStateFile, Buffer.from(JSON.stringify(rawState, null, 2), 'utf8'));
             }
         } catch { /* ignore */ }
     }
@@ -879,7 +1025,7 @@ async function listAllSessionsSummary(ctx) {
                     turnCount = full.events.filter(e => e.type === 'turn/start').length;
                     title = snapTitle || extractTitleFromEvents(full.header, full.events);
                     updatedAt = full.events.at(-1)?.time || updatedAt || full.header?.createdAt || 0;
-                    SESSION_SUMMARY_MEMO.set(sessionId, {
+                    setSummaryMemoBounded(sessionId, {
                         rev: memoRev,
                         header,
                         eventCount,
@@ -913,6 +1059,11 @@ async function listAllSessionsSummary(ctx) {
             isPinned: pinnedSet.has(sessionId),
             isOrphan: ws === null,
         });
+    }
+
+    for (const cachedId of SESSION_SUMMARY_MEMO.keys()) {
+        if (!allIds.has(cachedId))
+            SESSION_SUMMARY_MEMO.delete(cachedId);
     }
 
     items.sort((a, b) => (b.isPinned - a.isPinned) || ((b.updatedAt || b.createdAt) - (a.updatedAt || a.createdAt)));
@@ -961,8 +1112,8 @@ export function apply(ctx) {
 
             if (req.method === 'GET' && subPath === '/api/session') {
                 const sessionId = (urlObj.searchParams.get('sessionId') ?? '').trim();
-                if (!sessionId)
-                    return respondJson(res, 400, { error: '缺少 sessionId 参数' });
+                if (!isValidSessionId(sessionId))
+                    return respondJson(res, 400, { error: 'Invalid or missing sessionId parameter' });
                 const { sessionsRoot, projCacheDir } = resolveDataPaths(ctx);
                 const disk = findSessionDiskArtifacts(sessionsRoot, projCacheDir, sessionId);
                 const full = await readFullSessionLog(ctx, sessionId);
@@ -983,34 +1134,36 @@ export function apply(ctx) {
                 const body = await readJsonBody(req);
                 const sessionId = String(body.sessionId ?? '').trim();
                 const title = String(body.title ?? '').trim();
-                if (!sessionId || !title)
-                    return respondJson(res, 400, { error: '请提供有效的 sessionId 和新标题' });
+                if (!isValidSessionId(sessionId) || !title)
+                    return respondJson(res, 400, { error: 'Please provide a valid sessionId and non-empty title' });
 
-                const liveSession = ctx.sessions?.get?.(sessionId);
-                const titleSvc = ctx.get?.('sessionTitle');
-                if (liveSession && titleSvc?.rename) {
-                    titleSvc.rename(liveSession, title);
-                    await ctx.sessions.flush(liveSession);
-                    SESSION_SUMMARY_MEMO.delete(sessionId);
-                    return respondJson(res, 200, { ok: true, sessionId, title });
-                }
+                await withSessionLock(sessionId, async () => {
+                    const liveSession = ctx.sessions?.get?.(sessionId);
+                    const titleSvc = ctx.get?.('sessionTitle');
+                    if (liveSession && titleSvc?.rename) {
+                        titleSvc.rename(liveSession, title);
+                        await ctx.sessions.flush(liveSession);
+                        SESSION_SUMMARY_MEMO.delete(sessionId);
+                        return;
+                    }
 
-                const full = await readFullSessionLog(ctx, sessionId);
-                const wasLive = await unloadLiveSession(ctx, sessionId);
-                const newEvents = structuredClone(full.events);
-                const now = Date.now();
-                ensureInheritedCutBeforeAppend(full.header, full.inheritedEventCount, newEvents, now);
-                newEvents.push({
-                    type: 'session/title',
-                    seq: newEvents.length,
-                    time: now,
-                    data: {
-                        title,
-                        messageSeqs: [],
-                        source: { kind: 'user' },
-                    },
+                    const full = await readFullSessionLog(ctx, sessionId);
+                    const wasLive = await unloadLiveSession(ctx, sessionId);
+                    const newEvents = structuredClone(full.events);
+                    const now = Date.now();
+                    ensureInheritedCutBeforeAppend(full.header, full.inheritedEventCount, newEvents, now);
+                    newEvents.push({
+                        type: 'session/title',
+                        seq: newEvents.length,
+                        time: now,
+                        data: {
+                            title,
+                            messageSeqs: [],
+                            source: { kind: 'user' },
+                        },
+                    });
+                    await commitRewrittenSessionInPlace(ctx, sessionId, full.header, full.inheritedEventCount, newEvents, wasLive);
                 });
-                await commitRewrittenSessionInPlace(ctx, sessionId, full.header, full.inheritedEventCount, newEvents, wasLive);
                 return respondJson(res, 200, { ok: true, sessionId, title });
             }
 
@@ -1020,40 +1173,42 @@ export function apply(ctx) {
                 const eventSeq = Number(body.eventSeq);
                 const blockIndex = Number(body.blockIndex);
                 const newText = typeof body.text === 'string' ? body.text : '';
-                if (!sessionId || !Number.isInteger(eventSeq) || !Number.isInteger(blockIndex)) {
-                    return respondJson(res, 400, { error: '参数不完整：需要 sessionId、eventSeq、blockIndex 与 text' });
+                if (!isValidSessionId(sessionId) || !Number.isInteger(eventSeq) || !Number.isInteger(blockIndex) || blockIndex < 0) {
+                    return respondJson(res, 400, { error: 'Invalid parameters: valid sessionId, eventSeq, blockIndex, and text are required' });
                 }
 
-                const full = await readFullSessionLog(ctx, sessionId);
-                const newEvents = structuredClone(full.events);
-                const targetEv = newEvents.find(e => e.seq === eventSeq);
-                if (!targetEv) {
-                    return respondJson(res, 404, { error: `未找到序号 seq=${eventSeq} 的消息事件` });
-                }
+                await withSessionLock(sessionId, async () => {
+                    const full = await readFullSessionLog(ctx, sessionId);
+                    const newEvents = structuredClone(full.events);
+                    const targetEv = newEvents.find(e => e.seq === eventSeq);
+                    if (!targetEv) {
+                        throw new HttpError(404, `Message event seq=${eventSeq} not found`);
+                    }
 
-                if (targetEv.type === 'user/message') {
-                    const block = targetEv.data?.content?.[blockIndex];
-                    if (!block || block.type !== 'text')
-                        return respondJson(res, 400, { error: '目标用户消息块不是可编辑文本' });
-                    block.text = newText;
-                } else if (targetEv.type === 'assistant/message') {
-                    const block = targetEv.data?.message?.content?.[blockIndex];
-                    if (!block || (block.type !== 'text' && block.type !== 'reasoning' && block.type !== 'thinking'))
-                        return respondJson(res, 400, { error: '目标助手消息块不是文本或思考块' });
-                    if (block.type === 'thinking' && typeof block.thinking === 'string' && typeof block.text !== 'string') {
-                        block.thinking = newText;
-                    } else {
+                    if (targetEv.type === 'user/message') {
+                        const block = targetEv.data?.content?.[blockIndex];
+                        if (!block || block.type !== 'text')
+                            throw new HttpError(400, 'Target user message block is not editable text');
                         block.text = newText;
+                    } else if (targetEv.type === 'assistant/message') {
+                        const block = targetEv.data?.message?.content?.[blockIndex];
+                        if (!block || (block.type !== 'text' && block.type !== 'reasoning' && block.type !== 'thinking'))
+                            throw new HttpError(400, 'Target assistant message block is not editable text or reasoning');
+                        if (block.type === 'thinking' && typeof block.thinking === 'string' && typeof block.text !== 'string') {
+                            block.thinking = newText;
+                        } else {
+                            block.text = newText;
+                        }
+                        if (Array.isArray(targetEv.data.stream)) {
+                            targetEv.data.stream = [];
+                        }
+                    } else {
+                        throw new HttpError(400, `Event type ${targetEv.type} does not support direct text editing`);
                     }
-                    if (Array.isArray(targetEv.data.stream)) {
-                        targetEv.data.stream = [];
-                    }
-                } else {
-                    return respondJson(res, 400, { error: `事件类型 ${targetEv.type} 不支持直接编辑文本` });
-                }
 
-                const wasLive = await unloadLiveSession(ctx, sessionId);
-                await commitRewrittenSessionInPlace(ctx, sessionId, full.header, full.inheritedEventCount, newEvents, wasLive);
+                    const wasLive = await unloadLiveSession(ctx, sessionId);
+                    await commitRewrittenSessionInPlace(ctx, sessionId, full.header, full.inheritedEventCount, newEvents, wasLive);
+                });
                 return respondJson(res, 200, { ok: true, sessionId, eventSeq, blockIndex });
             }
 
@@ -1061,19 +1216,22 @@ export function apply(ctx) {
                 const body = await readJsonBody(req);
                 const sessionId = String(body.sessionId ?? '').trim();
                 const turns = Array.isArray(body.turns) ? body.turns.map(Number).filter(Number.isInteger) : [];
-                if (!sessionId || turns.length === 0) {
-                    return respondJson(res, 400, { error: '请指定要移除的回合编号' });
+                if (!isValidSessionId(sessionId) || turns.length === 0) {
+                    return respondJson(res, 400, { error: 'Please specify a valid sessionId and turn numbers to remove' });
                 }
 
-                const full = await readFullSessionLog(ctx, sessionId);
-                const wasLive = await unloadLiveSession(ctx, sessionId);
-                const resequenced = removeTurnsAndResequence(full.events, new Set(turns));
-                await commitRewrittenSessionInPlace(ctx, sessionId, full.header, full.inheritedEventCount, resequenced, wasLive);
+                const remainingEvents = await withSessionLock(sessionId, async () => {
+                    const full = await readFullSessionLog(ctx, sessionId);
+                    const wasLive = await unloadLiveSession(ctx, sessionId);
+                    const resequenced = removeTurnsAndResequence(full.events, new Set(turns));
+                    await commitRewrittenSessionInPlace(ctx, sessionId, full.header, full.inheritedEventCount, resequenced, wasLive);
+                    return resequenced.length;
+                });
                 return respondJson(res, 200, {
                     ok: true,
                     sessionId,
                     removedTurns: turns,
-                    remainingEvents: resequenced.length,
+                    remainingEvents,
                 });
             }
 
@@ -1083,52 +1241,55 @@ export function apply(ctx) {
                 const userText = String(body.userText ?? '').trim();
                 const assistantText = String(body.assistantText ?? '').trim();
                 const reasoningText = String(body.reasoningText ?? '').trim();
-                if (!sessionId || !userText || !assistantText) {
-                    return respondJson(res, 400, { error: '追加对话轮次需要填写用户内容与助手回复内容' });
+                if (!isValidSessionId(sessionId) || !userText || !assistantText) {
+                    return respondJson(res, 400, { error: 'Appending a turn requires a valid sessionId, userText, and assistantText' });
                 }
 
-                const full = await readFullSessionLog(ctx, sessionId);
-                const wasLive = await unloadLiveSession(ctx, sessionId);
-                const newEvents = structuredClone(full.events);
-                const now = Date.now();
-                ensureInheritedCutBeforeAppend(full.header, full.inheritedEventCount, newEvents, now);
-                const existingMaxTurn = newEvents.reduce((m, e) => e.type === 'turn/start' ? Math.max(m, e.data?.turn ?? 0) : m, 0);
-                const nextTurn = existingMaxTurn + 1;
-                const lastModelEv = [...newEvents].reverse().find(e => e.type === 'assistant/message');
-                const provider = lastModelEv?.data?.message?.source?.provider ?? 'vertex-direct';
-                const model = lastModelEv?.data?.message?.source?.model ?? 'gemini-4-carbon';
+                const nextTurn = await withSessionLock(sessionId, async () => {
+                    const full = await readFullSessionLog(ctx, sessionId);
+                    const wasLive = await unloadLiveSession(ctx, sessionId);
+                    const newEvents = structuredClone(full.events);
+                    const now = Date.now();
+                    ensureInheritedCutBeforeAppend(full.header, full.inheritedEventCount, newEvents, now);
+                    const existingMaxTurn = newEvents.reduce((m, e) => e.type === 'turn/start' ? Math.max(m, e.data?.turn ?? 0) : m, 0);
+                    const turnNum = existingMaxTurn + 1;
+                    const lastModelEv = [...newEvents].reverse().find(e => e.type === 'assistant/message');
+                    const provider = lastModelEv?.data?.message?.source?.provider ?? 'vertex-direct';
+                    const model = lastModelEv?.data?.message?.source?.model ?? 'gemini-4-carbon';
 
-                const pushEv = (type, data, extra = {}) => {
-                    newEvents.push({ type, seq: newEvents.length, time: now, data, ...extra });
-                };
+                    const pushEv = (type, data, extra = {}) => {
+                        newEvents.push({ type, seq: newEvents.length, time: now, data, ...extra });
+                    };
 
-                pushEv('turn/start', { turn: nextTurn });
-                pushEv('user/message', {
-                    id: randomUUID(),
-                    role: 'user',
-                    content: [{ type: 'text', text: userText }],
-                    source: { kind: 'user' },
-                }, { surfaceOp: 'append' });
-                pushEv('step/start', { turn: nextTurn, step: 1 });
-                const assistantBlocks = [];
-                if (reasoningText)
-                    assistantBlocks.push({ type: 'reasoning', text: reasoningText });
-                assistantBlocks.push({ type: 'text', text: assistantText });
-                pushEv('assistant/message', {
-                    turn: nextTurn,
-                    step: 1,
-                    stream: [],
-                    message: {
+                    pushEv('turn/start', { turn: turnNum });
+                    pushEv('user/message', {
                         id: randomUUID(),
-                        role: 'assistant',
-                        content: assistantBlocks,
-                        source: { kind: 'model', provider, model },
-                    },
-                }, { surfaceOp: 'append' });
-                pushEv('step/end', { turn: nextTurn, step: 1 });
-                pushEv('turn/end', { turn: nextTurn, reason: { kind: 'completed' } });
+                        role: 'user',
+                        content: [{ type: 'text', text: userText }],
+                        source: { kind: 'user' },
+                    }, { surfaceOp: 'append' });
+                    pushEv('step/start', { turn: turnNum, step: 1 });
+                    const assistantBlocks = [];
+                    if (reasoningText)
+                        assistantBlocks.push({ type: 'reasoning', text: reasoningText });
+                    assistantBlocks.push({ type: 'text', text: assistantText });
+                    pushEv('assistant/message', {
+                        turn: turnNum,
+                        step: 1,
+                        stream: [],
+                        message: {
+                            id: randomUUID(),
+                            role: 'assistant',
+                            content: assistantBlocks,
+                            source: { kind: 'model', provider, model },
+                        },
+                    }, { surfaceOp: 'append' });
+                    pushEv('step/end', { turn: turnNum, step: 1 });
+                    pushEv('turn/end', { turn: turnNum, reason: { kind: 'completed' } });
 
-                await commitRewrittenSessionInPlace(ctx, sessionId, full.header, full.inheritedEventCount, newEvents, wasLive);
+                    await commitRewrittenSessionInPlace(ctx, sessionId, full.header, full.inheritedEventCount, newEvents, wasLive);
+                    return turnNum;
+                });
                 return respondJson(res, 200, { ok: true, sessionId, turn: nextTurn });
             }
 
@@ -1136,15 +1297,16 @@ export function apply(ctx) {
                 const body = await readJsonBody(req);
                 const sessionIds = Array.isArray(body.sessionIds) ? body.sessionIds : [];
                 if (sessionIds.length === 0)
-                    return respondJson(res, 400, { error: '请至少选择一个要彻底删除的会话' });
+                    return respondJson(res, 400, { error: 'Please select at least one session to delete' });
 
                 const result = await permanentlyDeleteSessions(ctx, sessionIds);
                 return respondJson(res, 200, { ok: true, ...result });
             }
 
-            respondJson(res, 404, { error: `未知接口路径: ${subPath}` });
+            respondJson(res, 404, { error: `Unknown API path: ${subPath}` });
         } catch (error) {
-            respondJson(res, 500, {
+            const status = error instanceof HttpError && Number.isInteger(error.statusCode) ? error.statusCode : 500;
+            respondJson(res, status, {
                 error: error instanceof Error ? error.message : String(error),
             });
         }
@@ -1164,5 +1326,8 @@ export {
     collectAttachmentIdsFromEvents,
     computeValidInheritedEventCount,
     ensureInheritedCutBeforeAppend,
+    isValidSessionId,
+    isPathWithinRoot,
+    withSessionLock,
 };
 export default { name, inject, apply };

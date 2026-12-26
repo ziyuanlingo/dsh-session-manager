@@ -3,7 +3,7 @@ const LANG_STORAGE_KEY = 'dsh_i18n_lang';
 
 const I18N = {
   en: {
-    docTitle: '🗂️ DSH Session Manager & In-Place Editor v1.0.3',
+    docTitle: '🗂️ DSH Session Manager & In-Place Editor v1.0.4',
     brandTitle: '🗂️ DSH Session Manager',
     tipRefresh: 'Refresh session list',
     btnRefresh: '🔄 Refresh',
@@ -28,9 +28,9 @@ const I18N = {
     tipDeleteItem: 'Permanently delete this session and its disk files',
     tipToggleSidebar: 'Show / hide session list',
     btnToggleSidebar: '☰ Sessions',
-    paneSubtitle: 'v1.0.3 · In-Place Zstd Lossless Rewrite & True Physical Storage Cleaner',
+    paneSubtitle: 'v1.0.4 · In-Place Zstd Lossless Rewrite & True Physical Storage Cleaner',
     emptyStateTitle: 'Select any session on the left to inspect, edit in place, or physically delete',
-    emptyStateDesc: 'Supports lossless in-place editing of user messages, reasoning/thinking blocks, and assistant replies (zero duplicate session clones), turn trimming, and complete physical removal of <code>.jsonl.zstd</code> logs, projection caches, and orphaned attachments.',
+    emptyStateDesc: 'Supports lossless in-place editing of user messages, reasoning/thinking blocks, and assistant replies (zero duplicate session clones), turn trimming, and complete physical removal of `.jsonl.zstd` logs, projection caches, and orphaned attachments.',
     phSessionTitle: 'Enter session title…',
     btnSaveTitle: '💾 Save Title',
     tipReloadHost: 'Reload outer DSH view to reflect updated conversation',
@@ -102,7 +102,7 @@ const I18N = {
     errAppendTurn: 'Append failed: {err}',
   },
   'zh-CN': {
-    docTitle: '🗂️ DSH 会话管理与原地编辑工作台 v1.0.3',
+    docTitle: '🗂️ DSH 会话管理与原地编辑工作台 v1.0.4',
     brandTitle: '🗂️ DSH 会话管理工作台',
     tipRefresh: '刷新会话列表',
     btnRefresh: '🔄 刷新',
@@ -127,9 +127,9 @@ const I18N = {
     tipDeleteItem: '彻底物理删除此会话及磁盘文件',
     tipToggleSidebar: '展开/收起左侧列表',
     btnToggleSidebar: '☰ 会话列表',
-    paneSubtitle: 'v1.0.3 · 多帧 Zstd 原地无损重写 & 六步彻底物理级存储清理',
+    paneSubtitle: 'v1.0.4 · 多帧 Zstd 原地无损重写 & 六步彻底物理级存储清理',
     emptyStateTitle: '选择左侧任意会话即可查看、原地修改内容或彻底物理删除',
-    emptyStateDesc: '支持原地无损修改用户消息、思考链与助手回复（不产生多余副本），删除任意回合，以及连同磁盘 <code>.jsonl.zstd</code>、投影缓存与孤儿附件一并彻底物理删除。',
+    emptyStateDesc: '支持原地无损修改用户消息、思考链与助手回复（不产生多余副本），删除任意回合，以及连同磁盘 `.jsonl.zstd`、投影缓存与孤儿附件一并彻底物理删除。',
     phSessionTitle: '输入会话标题…',
     btnSaveTitle: '💾 保存标题',
     tipReloadHost: '通知外层 DSH 刷新页面以同步展示最新修改后的对话',
@@ -201,7 +201,7 @@ const I18N = {
     errAppendTurn: '追加失败：{err}',
   },
   ja: {
-    docTitle: '🗂️ DSH セッション管理＆インプレース編集ワークベンチ v1.0.3',
+    docTitle: '🗂️ DSH セッション管理＆インプレース編集ワークベンチ v1.0.4',
     brandTitle: '🗂️ DSH セッション管理',
     tipRefresh: 'セッション一覧を更新',
     btnRefresh: '🔄 更新',
@@ -226,9 +226,9 @@ const I18N = {
     tipDeleteItem: 'このセッションとディスク上の全関連ファイルを完全削除',
     tipToggleSidebar: 'セッション一覧の表示 / 非表示',
     btnToggleSidebar: '☰ 一覧',
-    paneSubtitle: 'v1.0.3 · マルチフレームZstd無劣化インプレース書換＆物理ストレージ完全削除',
+    paneSubtitle: 'v1.0.4 · マルチフレームZstd無劣化インプレース書換＆物理ストレージ完全削除',
     emptyStateTitle: '左側のリストからセッションを選択して内容確認・インプレース編集・完全削除を実行',
-    emptyStateDesc: 'ユーザー発言・思考チェーン（Reasoning / Thinking）・アシスタント応答の無劣化インプレース編集（不要な複製セッションを作らない）、指定ターンの削除や切り詰め、および <code>.jsonl.zstd</code> ログ・投影キャッシュ・未参照添付ファイルの完全物理削除に対応しています。',
+    emptyStateDesc: 'ユーザー発言・思考チェーン（Reasoning / Thinking）・アシスタント応答の無劣化インプレース編集（不要な複製セッションを作らない）、指定ターンの削除や切り詰め、および `.jsonl.zstd` ログ・投影キャッシュ・未参照添付ファイルの完全物理削除に対応しています。',
     phSessionTitle: 'セッションタイトルを入力…',
     btnSaveTitle: '💾 タイトル保存',
     tipReloadHost: '外側のDSH画面を再読み込みして最新の会話内容を反映',
@@ -368,6 +368,21 @@ const els = {
   modalConfirm: document.getElementById('modal-confirm'),
 };
 
+function renderInlineCodeText(el, template) {
+  el.replaceChildren();
+  const parts = String(template).split(/(`[^`]+`)/g);
+  for (const part of parts) {
+    if (!part) continue;
+    if (part.startsWith('`') && part.endsWith('`') && part.length >= 2) {
+      const code = document.createElement('code');
+      code.textContent = part.slice(1, -1);
+      el.appendChild(code);
+    } else {
+      el.appendChild(document.createTextNode(part));
+    }
+  }
+}
+
 function applyStaticTranslations() {
   document.documentElement.lang = currentLang;
   document.title = t('docTitle');
@@ -381,9 +396,9 @@ function applyStaticTranslations() {
     if (key) el.textContent = t(key);
   });
 
-  document.querySelectorAll('[data-i18n-html]').forEach(el => {
-    const key = el.getAttribute('data-i18n-html');
-    if (key) el.innerHTML = t(key);
+  document.querySelectorAll('[data-i18n-code]').forEach(el => {
+    const key = el.getAttribute('data-i18n-code');
+    if (key) renderInlineCodeText(el, t(key));
   });
 
   document.querySelectorAll('[data-i18n-placeholder]').forEach(el => {
@@ -468,14 +483,27 @@ function askConfirm(title, message, confirmLabel) {
     els.modalCancel.textContent = t('btnCancel');
     els.modalBackdrop.classList.remove('hidden');
 
+    let settled = false;
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') cleanup(false);
+    };
+    const onBackdropClick = (e) => {
+      if (e.target === els.modalBackdrop) cleanup(false);
+    };
     const cleanup = (val) => {
+      if (settled) return;
+      settled = true;
       els.modalBackdrop.classList.add('hidden');
       els.modalCancel.onclick = null;
       els.modalConfirm.onclick = null;
+      els.modalBackdrop.removeEventListener('click', onBackdropClick);
+      window.removeEventListener('keydown', onKeyDown);
       resolve(val);
     };
     els.modalCancel.onclick = () => cleanup(false);
     els.modalConfirm.onclick = () => cleanup(true);
+    els.modalBackdrop.addEventListener('click', onBackdropClick);
+    window.addEventListener('keydown', onKeyDown);
   });
 }
 
@@ -530,7 +558,7 @@ function updateBatchControls() {
 function renderWorkspaceOptions() {
   const prev = els.workspaceFilter.value || '__all__';
   const workspaces = state.summary?.workspaces ?? [];
-  els.workspaceFilter.innerHTML = '';
+  els.workspaceFilter.replaceChildren();
 
   const addOpt = (val, text) => {
     const opt = document.createElement('option');
@@ -558,7 +586,7 @@ function renderWorkspaceOptions() {
 
 function renderSessionList() {
   applyFilters();
-  els.sessionList.innerHTML = '';
+  els.sessionList.replaceChildren();
 
   if (state.summary) {
     els.globalStats.textContent = t('globalStatsSummary', {
@@ -688,7 +716,7 @@ async function selectSession(sessionId) {
 function renderSessionDetail(detail) {
   els.detailTitleInput.value = detail.title || '';
 
-  els.detailMeta.innerHTML = '';
+  els.detailMeta.replaceChildren();
   const addMeta = (label, codeText) => {
     const span = document.createElement('span');
     span.textContent = label + ' ';
@@ -709,9 +737,9 @@ function renderSessionDetail(detail) {
     addMeta(t('metaAttachments'), t('metaAttachmentsVal', { count: detail.attachments.length }));
   }
 
-  els.turnsContainer.innerHTML = '';
+  els.turnsContainer.replaceChildren();
   if (els.turnNavBar) {
-    els.turnNavBar.innerHTML = '';
+    els.turnNavBar.replaceChildren();
   }
   const turns = detail.turns || [];
   if (turns.length === 0) {

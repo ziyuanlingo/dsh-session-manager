@@ -4,7 +4,7 @@
 
 **面向 DeepSeek Harness (DSH `v0.2.x` / `v4` Zstd 日志格式) 的原地会话内容编辑、轮次裁剪与真物理存储清理插件**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.3-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-session-manager/releases/tag/v1.0.3)
+[![Version](https://img.shields.io/badge/Version-v1.0.4-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-session-manager/releases/tag/v1.0.4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org/)
 [![DSH Compatibility](https://img.shields.io/badge/DSH-%3E%3D0.1.0--0%20%3C1.0.0-ff69b4.svg)](https://github.com/ziyuanlingo/dsh-session-manager)
@@ -17,7 +17,7 @@
 1. **无法真正删除会话与磁盘文件**：归档仅隐藏侧边栏条目，`data/dsh/sessions/` 下的多帧 Zstandard 日志（`session.v4.jsonl.zstd`）、`session_projcache` 投影快照以及上传附件依然长期占用磁盘；
 2. **传统分支式编辑产生大量冗余副本**：旧版第三方消息编辑插件不仅因依赖已移除的前端内部 Store 包在 DSH `0.2.1+` 崩溃，且每次微调一句话都会克隆出一个全新的会话 ID，导致侧边栏迅速堆积大量历史分支垃圾。
 
-**`dsh-session-manager` (`v1.0.3`)** 提供 **100% 原地无损修改会话内容（In-Place Lossless Rewrite）** 与 **六步彻底物理级清理（True Physical Deletion）**，零外部运行时依赖（直接利用 Node.js 22+ 原生 Zstandard 能力与 DSH 官方 `Session.prepare` 双模式契约预校验），并配备支持 **`EN | 中文 | 日本語` 实时切换的三语可视化工作台**，同时挂载在左侧边栏面板与每个对话顶部的标签页中。
+**`dsh-session-manager` (`v1.0.4`)** 提供 **100% 原地无损修改会话内容（In-Place Lossless Rewrite）** 与 **六步彻底物理级清理（True Physical Deletion）**，零外部运行时依赖（直接利用 Node.js 22+ 原生 Zstandard 能力与 DSH 官方 `Session.prepare` 双模式契约预校验），并配备支持 **`EN | 中文 | 日本語` 实时切换的三语可视化工作台**，同时挂载在左侧边栏面板与每个对话顶部的标签页中。
 
 ---
 
@@ -109,6 +109,11 @@ dsh plugin --profile web add github:ziyuanlingo/dsh-session-manager
 ---
 
 ## 更新日志
+
+### `v1.0.4`
+- **路径穿越与目录边界双重安全加固**：全部 HTTP API 入口统一严格校验 `sessionId` 合法性，并在物理读写/删除会话目录及投影缓存前强制执行根目录 Containment 边界检查。
+- **按会话串行互斥写锁与故障零残留原子写盘**：为原地修改与物理删除增加按 `sessionId` 串行化的异步互斥锁防并发覆盖，封装带 `fsync` 与异常临时文件自动清理的原子写入函数，收紧内存摘要缓存容量上限，并对畸形/超限 JSON 请求体返回语义正确的 `400` / `413` 状态码。
+- **Zstd 多帧解码越界防护与前端零 `innerHTML` 加固**：补全 Zstd 帧头/块载荷越界检查与 Skippable Frame 兼容支持，将前端 Web UI 彻底升级为纯 DOM 安全构建（零 `innerHTML`），并为确认弹窗增加 `Escape` 键与遮罩取消支持。
 
 ### `v1.0.3`
 - **新增英/中/日（`EN | 中文 | 日本語`）实时三语切换 Web UI**：默认英文界面，右上角常驻三语切换器（无论是否选中会话均随时可切），并与外层 DSH 侧边栏及会话标签页联动。

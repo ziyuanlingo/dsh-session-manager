@@ -4,7 +4,7 @@
 
 **DeepSeek Harness (DSH `v0.2.x` / `v4` Zstd ログ形式) 向けインプレース・セッション編集、ターン切り詰め＆物理ストレージ完全削除プラグイン**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.3-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-session-manager/releases/tag/v1.0.3)
+[![Version](https://img.shields.io/badge/Version-v1.0.4-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-session-manager/releases/tag/v1.0.4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org/)
 [![DSH Compatibility](https://img.shields.io/badge/DSH-%3E%3D0.1.0--0%20%3C1.0.0-ff69b4.svg)](https://github.com/ziyuanlingo/dsh-session-manager)
@@ -17,7 +17,7 @@ DeepSeek Harness（DSH `0.2.x`）を用いたマルチターン翻訳ワーク�
 1. **セッションとディスクファイルの物理削除ができない**：標準のアーカイブ操作はサイドバー上の表示を隠すだけで、`data/dsh/sessions/` 配下のマルチフレーム Zstandard ログ（`session.v4.jsonl.zstd`）、`session_projcache` の投影スナップショット、およびアップロード済み添付ファイルがディスクを圧迫し続けます。
 2. **ブランチ複製型エディタによる履歴の肥大化**：従来のサードパーティ製編集プラグインは DSH `0.2.1+` の内部 Store 変更で動作しなくなったほか、1文字修正するたびに新しいセッション ID を複製生成するため、サイドバーに不要な派生ブランチが大量に蓄積してしまいます。
 
-**`dsh-session-manager` (`v1.0.3`)** は、外部ランタイム依存ゼロ（Node.js 22+ 標準のネイティブ Zstandard 圧縮と DSH 公式 `Session.prepare` デュアル検証を活用）で **100% 無劣化のインプレース・セッション書き換え** と **6段階の完全物理ストレージ削除** を実現します。さらに **英語・中国語・日本語（`EN | 中文 | 日本語`）のリアルタイム切替に対応した Web ワークベンチ** を備え、左サイドバーと各会話タブの双方からシームレスに利用できます。
+**`dsh-session-manager` (`v1.0.4`)** は、外部ランタイム依存ゼロ（Node.js 22+ 標準のネイティブ Zstandard 圧縮と DSH 公式 `Session.prepare` デュアル検証を活用）で **100% 無劣化のインプレース・セッション書き換え** と **6段階の完全物理ストレージ削除** を実現します。さらに **英語・中国語・日本語（`EN | 中文 | 日本語`）のリアルタイム切替に対応した Web ワークベンチ** を備え、左サイドバーと各会話タブの双方からシームレスに利用できます。
 
 ---
 
@@ -109,6 +109,11 @@ dsh plugin --profile web add github:ziyuanlingo/dsh-session-manager
 ---
 
 ## 更新履歴
+
+### `v1.0.4`
+- **パストラバーサル対策＆ルート境界検証の強化**：全 API エンドポイントで `sessionId` を厳格に検証し、セッションディレクトリやキャッシュの読み書き・物理削除前に必ずルートディレクトリ内包チェックを実行。
+- **セッション単位の非同期書き込みロック＆障害時クリーンアップ付きアトミック書込**：同一セッションへの同時インプレース編集・削除を直列化して競合を防止、`fsync`＋失敗時一時ファイル自動削除付きの原子書き込みへ統一し、メモリキャッシュの上限管理と不正／過大 JSON への `400`／`413` 応答を整備。
+- **Zstd 境界チェック強化＆ゼロ `innerHTML` Web UI**：マルチフレーム Zstd デコーダに厳密なバッファ境界検査と Skippable Frame 対応を追加し、Web UI から `innerHTML` 呼び出しを完全撤廃、確認モーダルへ `Escape`／背景クリックキャンセルを追加。
 
 ### `v1.0.3`
 - **3言語リアルタイム切替 Web UI (`EN | 中文 | 日本語`) の搭載**：デフォルト英語表示と右上の常設言語スイッチャーを追加し、Web ワークベンチおよび DSH サイドバー／会話タブ埋め込みの双方で言語設定を共有。

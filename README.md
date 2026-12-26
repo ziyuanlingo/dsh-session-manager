@@ -4,7 +4,7 @@
 
 **In-Place Session Editor, Turn Trimmer & True Physical Storage Cleaner for DeepSeek Harness (DSH `v0.2.x` / `v4` Zstd Logs)**
 
-[![Version](https://img.shields.io/badge/Version-v1.0.3-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-session-manager/releases/tag/v1.0.3)
+[![Version](https://img.shields.io/badge/Version-v1.0.4-ec6aa0.svg)](https://github.com/ziyuanlingo/dsh-session-manager/releases/tag/v1.0.4)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen.svg)](https://nodejs.org/)
 [![DSH Compatibility](https://img.shields.io/badge/DSH-%3E%3D0.1.0--0%20%3C1.0.0-ff69b4.svg)](https://github.com/ziyuanlingo/dsh-session-manager)
@@ -17,7 +17,7 @@ In multi-turn translation workbenches and long-running Agent workflows on DeepSe
 1. **No physical deletion of sessions or disk artifacts**: Archiving merely hides sidebar entries while multi-frame Zstandard logs (`session.v4.jsonl.zstd` under `data/dsh/sessions/`), projection snapshots (`session_projcache`), and unreferenced uploaded attachments continue accumulating on disk.
 2. **Branch-cloning editors pollute the workspace**: Legacy third-party editors either break on DSH `0.2.1+` due to removed internal frontend stores or clone a brand-new session ID on every single typo fix, rapidly cluttering the sidebar with redundant branches.
 
-**`dsh-session-manager` (`v1.0.3`)** provides **100% lossless in-place session rewriting** and **six-stage true physical storage cleanup** with zero external runtime dependencies (powered by Node.js 22+ native Zstandard compression and dual DSH `Session.prepare` contract verification), complete with a **real-time trilingual (`EN | 中文 | 日本語`) Web Workbench** mounted in both the main sidebar and per-conversation tabs.
+**`dsh-session-manager` (`v1.0.4`)** provides **100% lossless in-place session rewriting** and **six-stage true physical storage cleanup** with zero external runtime dependencies (powered by Node.js 22+ native Zstandard compression and dual DSH `Session.prepare` contract verification), complete with a **real-time trilingual (`EN | 中文 | 日本語`) Web Workbench** mounted in both the main sidebar and per-conversation tabs.
 
 ---
 
@@ -109,6 +109,11 @@ All routes are served under `/session-manager` on the same-origin DSH `webServer
 ---
 
 ## Changelog
+
+### `v1.0.4`
+- **Path-Traversal & Containment Hardening**: Strictly validates `sessionId` across every API endpoint and enforces root-directory containment checks before reading or physically deleting any session directory or cache file.
+- **Per-Session Async Write Lock & Crash-Safe Atomic Replacement**: Serializes concurrent in-place edits/deletions per session, ensures temp files are cleaned up on write failures, bounds the in-memory summary memo cache, and returns semantic HTTP `400`/`413` status codes on malformed/oversized JSON bodies.
+- **Bounds-Checked Zstd Multi-Frame Decoder & Zero-`innerHTML` UI**: Adds strict frame/block bounds checks and Zstd skippable-frame support, replaces remaining `innerHTML` calls in the Web UI with pure DOM construction, and adds `Escape`/backdrop dismissal to confirmation modals.
 
 ### `v1.0.3`
 - **Trilingual Real-Time Web UI (`EN | 中文 | 日本語`)**: Added an English-by-default interface with a persistent top-right `EN | 中文 | 日本語` switcher across both the standalone Web Workbench and DSH sidebar/conversation slot embeds.

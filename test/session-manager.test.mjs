@@ -1,9 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
+  apply,
   decodeMultiFrameZstd,
   encodeZstdFrameFallback,
   buildStructuredConversation,
@@ -11,6 +14,9 @@ import {
   collectAttachmentIdsFromEvents,
   computeValidInheritedEventCount,
   ensureInheritedCutBeforeAppend,
+  isValidSessionId,
+  isPathWithinRoot,
+  withSessionLock,
 } from '../index.mjs';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -172,15 +178,146 @@ test('buildStructuredConversation normalizes reasoning and thinking blocks acros
   assert.equal(step2Blocks[1].text, 'turn 2 final answer');
 });
 
-test('Web UI defaults to English and ships real-time EN | 中文 | 日本語 switcher (v1.0.3)', () => {
+test('Web UI defaults to English, uses zero innerHTML calls, and ships real-time EN | 中文 | 日本語 switcher (v1.0.4)', () => {
   const pkg = JSON.parse(readFileSync(join(REPO_ROOT, 'package.json'), 'utf8'));
   const html = readFileSync(join(REPO_ROOT, 'web', 'index.html'), 'utf8');
   const appJs = readFileSync(join(REPO_ROOT, 'web', 'app.js'), 'utf8');
   const clientJs = readFileSync(join(REPO_ROOT, 'client.js'), 'utf8');
 
-  assert.equal(pkg.version, '1.0.3');
+  assert.equal(pkg.version, '1.0.4');
   assert.ok(html.includes('<html lang="en">'));
   assert.ok(html.includes('data-lang="en"') && html.includes('data-lang="zh-CN"') && html.includes('data-lang="ja"'));
   assert.ok(appJs.includes('en:') && appJs.includes("'zh-CN':") && appJs.includes('ja:'));
+  assert.equal(appJs.includes('.innerHTML'), false, 'web/app.js must not use innerHTML to guarantee XSS immunity');
   assert.ok(clientJs.includes('Session Editor') && clientJs.includes('セッション管理'));
+});
+
+test('v1.0.4 security & reliability: path traversal guards, Zstd bounds/skippable frames, session mutex & end-to-end HTTP API', async () => {
+  // 1. Path traversal validation
+  assert.equal(isValidSessionId('sess_01-abc.v4'), true);
+  assert.equal(isValidSessionId('../etc/passwd'), false);
+  assert.equal(isValidSessionId('..'), false);
+  assert.equal(isValidSessionId('.'), false);
+  assert.equal(isValidSessionId('a/b'), false);
+  assert.equal(isValidSessionId('a\\b'), false);
+  assert.equal(isValidSessionId('a\0b'), false);
+  assert.equal(isValidSessionId(''), false);
+  for (const reserved of ['CON', 'PRN', 'AUX', 'NUL', 'COM1', 'COM9', 'LPT1', 'LPT9', 'con.json', 'nul.txt', 'sess1.']) {
+    assert.equal(isValidSessionId(reserved), false, `Windows reserved/trailing-dot ID "${reserved}" must be rejected`);
+  }
+
+  const rootDir = join(tmpdir(), 'dsh-sm-containment-root');
+  assert.equal(isPathWithinRoot(rootDir, join(rootDir, 'sess1')), true);
+  assert.equal(isPathWithinRoot(rootDir, join(rootDir, '..validDir')), true, 'valid child starting with .. must be allowed');
+  assert.equal(isPathWithinRoot(rootDir, join(rootDir, '..', 'escape')), false);
+
+  // 2. Zstd skippable frame & truncated-buffer bounds checks
+  const skippable = Buffer.alloc(12);
+  skippable.writeUInt32LE(0x184d2a50, 0);
+  skippable.writeUInt32LE(4, 4);
+  skippable.write('META', 8, 'ascii');
+  const zFrame = encodeZstdFrameFallback('{"type":"session","version":4,"id":"s-skip"}\n');
+  assert.equal(decodeMultiFrameZstd(Buffer.concat([skippable, zFrame])).trim(), '{"type":"session","version":4,"id":"s-skip"}');
+  assert.throws(() => decodeMultiFrameZstd(Buffer.from([0x28, 0xb5, 0x2f, 0xfd])), /Truncated Zstd frame descriptor/);
+  assert.throws(() => decodeMultiFrameZstd(Buffer.from([0x01, 0x02])), /Truncated Zstd frame magic/);
+
+  // 3. Per-session write mutex serializes concurrent writes strictly in order (including case-insensitive on win32)
+  const order = [];
+  await Promise.all([
+    withSessionLock('sess-race', async () => {
+      order.push('a-start');
+      await new Promise(r => setTimeout(r, 25));
+      order.push('a-end');
+    }),
+    withSessionLock(process.platform === 'win32' ? 'SESS-RACE' : 'sess-race', async () => {
+      order.push('b-start');
+      order.push('b-end');
+    }),
+  ]);
+  assert.deepEqual(order, ['a-start', 'a-end', 'b-start', 'b-end']);
+
+  // 4. End-to-end HTTP route integration (rejects traversal 400, malformed JSON 400, edits in place, deletes physically)
+  const tmpRoot = mkdtempSync(join(tmpdir(), 'dsh-sm-e2e-'));
+  try {
+    const sessionsRoot = join(tmpRoot, 'sessions');
+    const sessId = 'sess-e2e-001';
+    const sessDir = join(sessionsRoot, 'proj-alpha', sessId);
+    mkdirSync(sessDir, { recursive: true });
+    const zstdPath = join(sessDir, 'session.v4.jsonl.zstd');
+    const initialLines = [
+      JSON.stringify({ type: 'session', version: 4, id: sessId, createdAt: 1000 }),
+      JSON.stringify({ type: 'turn/start', seq: 0, time: 1001, data: { turn: 1 } }),
+      JSON.stringify({ type: 'user/message', seq: 1, time: 1002, data: { id: 'u1', role: 'user', content: [{ type: 'text', text: 'original prompt' }], source: { kind: 'user' } } }),
+      JSON.stringify({ type: 'assistant/message', seq: 2, time: 1003, data: { turn: 1, step: 1, message: { id: 'a1', role: 'assistant', content: [{ type: 'text', text: 'original reply' }], source: { kind: 'model', provider: 'p', model: 'm' } } } }),
+      JSON.stringify({ type: 'turn/end', seq: 3, time: 1004, data: { turn: 1, reason: { kind: 'completed' } } }),
+    ].join('\n') + '\n';
+    writeFileSync(zstdPath, encodeZstdFrameFallback(initialLines));
+
+    let registeredHandler = null;
+    const mockCtx = {
+      get(service) {
+        if (service === 'sessionPersistence') return { root: sessionsRoot };
+        return undefined;
+      },
+      effect(fn) { fn(); },
+      webServer: {
+        register({ handler }) {
+          registeredHandler = handler;
+        },
+      },
+    };
+    apply(mockCtx);
+    assert.equal(typeof registeredHandler, 'function');
+
+    const invoke = async (method, path, bodyStr = null) => {
+      const req = Readable.from(bodyStr === null ? [] : [Buffer.from(bodyStr, 'utf8')]);
+      req.method = method;
+      req.url = `/session-manager${path}`;
+      let status = 0;
+      let rawOut = '';
+      const res = {
+        writeHead(code) { status = code; },
+        end(chunk) { rawOut += chunk ? String(chunk) : ''; },
+      };
+      await registeredHandler(req, res);
+      return { status, body: JSON.parse(rawOut) };
+    };
+
+    // Traversal & DOS reserved device attempts blocked with HTTP 400
+    const badGet = await invoke('GET', '/api/session?sessionId=..%2F..%2Fetc');
+    assert.equal(badGet.status, 400);
+    const badDel = await invoke('POST', '/api/delete-sessions', JSON.stringify({ sessionIds: ['../proj-alpha'] }));
+    assert.equal(badDel.status, 400);
+    const badDosDel = await invoke('POST', '/api/delete-sessions', JSON.stringify({ sessionIds: ['NUL', 'sess1.'] }));
+    assert.equal(badDosDel.status, 400);
+    assert.equal(existsSync(sessDir), true, 'traversal attempt must never touch disk');
+
+    // Non-existent valid session returns semantic HTTP 404 (not 500)
+    const missingGet = await invoke('GET', '/api/session?sessionId=nonexistent-session-999');
+    assert.equal(missingGet.status, 404);
+
+    // Malformed JSON returns semantic HTTP 400 (not 500)
+    const badJson = await invoke('POST', '/api/rename', '{not-json');
+    assert.equal(badJson.status, 400);
+
+    // Valid in-place edit succeeds atomically & leaves 0 temp files
+    const editRes = await invoke('POST', '/api/edit-message', JSON.stringify({
+      sessionId: sessId,
+      eventSeq: 2,
+      blockIndex: 0,
+      text: 'edited reply cleanly',
+    }));
+    assert.equal(editRes.status, 200);
+    const detail = await invoke('GET', `/api/session?sessionId=${sessId}`);
+    assert.equal(detail.status, 200);
+    assert.equal(detail.body.turns[0].items[1].blocks[0].text, 'edited reply cleanly');
+
+    // Valid physical delete removes session directory cleanly
+    const delRes = await invoke('POST', '/api/delete-sessions', JSON.stringify({ sessionIds: [sessId] }));
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.body.deletedCount, 1);
+    assert.equal(existsSync(sessDir), false);
+  } finally {
+    rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
